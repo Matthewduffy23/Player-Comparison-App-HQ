@@ -5,6 +5,7 @@ import matplotlib.pyplot as plt
 from matplotlib.patches import Circle, Wedge
 from pathlib import Path
 import io
+import json
 import re
 
 from data_sources import season_source_picker
@@ -71,9 +72,73 @@ MINUTES_COLOR = "#374151"
 NUM_RINGS   = 11  # 0..100 deciles (plus center hole)
 INNER_HOLE  = 10
 
+# -------------- Physical data (Pipeline's build_physical.py) --------------
+# Sofascore running/sprint tracking, already downloaded by Pipeline — never
+# fetched by this app. Joined onto a row by (Wyscout ID, Season). Same shape
+# and join as Scouting-Hub's copy: build_physical.py writes both.
+PHYSICAL_METRIC_MAP = {
+    "Distance covered": "Distance_km_p90",
+    "Running distance": "Running_m_p90",
+    "High-speed running": "HSR_m_p90",
+    "Sprint distance": "Sprint_m_p90",
+    "High intensity %": "High_intensity_%",
+    "Sprints": "Sprints_p90",
+    "Top speed": "Top_speed_kmh",
+}
+PHYSICAL_RADAR_METRICS = list(PHYSICAL_METRIC_MAP.keys())
+TOP5_EUROPE_LEAGUES = ["England 1.", "Spain 1.", "Germany 1.", "Italy 1.", "France 1."]
+TOP9_EUROPE_LEAGUES = TOP5_EUROPE_LEAGUES + ["England 2.", "Portugal 1.", "Netherlands 1.", "Belgium 1."]
+PHYS_MIN_POOL = 50  # thin-league floor: below this, widen to all leagues with physical coverage
+
+
+@st.cache_data(show_spinner=False)
+def load_physical_data() -> dict:
+    p = Path(__file__).resolve().parent / "physical_data.json"
+    if not p.exists():
+        return {}
+    with open(p, encoding="utf-8") as f:
+        return json.load(f)
+
+
+PHYSICAL_RAW = load_physical_data()
+
+
+def _physical_value(wyscout_id, season, raw_key: str):
+    try:
+        key = str(int(wyscout_id))
+    except (TypeError, ValueError):
+        return np.nan
+    rec = PHYSICAL_RAW.get(key, {}).get(str(season))
+    return (rec or {}).get(raw_key, np.nan)
+
+
 # -------------- Theme selector (extras) --------------
 with st.expander("Radar settings", expanded=False):
     radar_theme = st.radio("Theme", ["Light", "Dark"], index=0, horizontal=True, key="radar_theme")
+
+    # Physical only applies to Players mode (team radars use TEAM_RADAR_METRICS
+    # and have no physical-data concept). Default ("Football only") reproduces
+    # the player radar exactly as before this option existed.
+    if MODE == "Players":
+        radar_data_mode = st.radio(
+            "Metrics", ["Football only", "Football + Physical", "Physical only"],
+            index=0, horizontal=True, key="radar_data_mode",
+            help=("Physical = Sofascore running/sprint tracking (distance, speed, intensity). "
+                  "Coverage is partial (mainly top leagues) — turning it on can shrink the "
+                  "comparison pool for players without it."),
+        )
+        if radar_data_mode != "Football only":
+            phys_pool_choice = st.radio(
+                "Physical pool",
+                ["Same as football pool", "Top 5 Leagues", "Top 9 Europe", "All leagues"],
+                index=0, horizontal=True, key="radar_phys_pool",
+                help="Which leagues the Physical slices are percentiled against (football slices always use the role's own league/season pool, unchanged).",
+            )
+        else:
+            phys_pool_choice = "Same as football pool"
+    else:
+        radar_data_mode = "Football only"
+        phys_pool_choice = "Same as football pool"
 
 if radar_theme == "Dark":
     PAGE_BG = "#0a0f1c"
@@ -213,9 +278,12 @@ def _tangent_rotation(ax, theta):
 
 
 def draw_radar(labels, A_r, B_r, decile_ticks, headerA, subA, subA2, headerB, subB, subB2,
-               show_avg=False, AVG_r=None):
+               show_avg=False, AVG_r=None, n_football=0, show_divider=False):
     """
     decile_ticks: list of arrays (len==11) with true dataset deciles (0..100) for each metric
+    n_football/show_divider: Football+Physical mode draws a dashed divider and a
+    "PHYSICAL" label at the boundary where the physical-metric arc starts. Purely
+    visual — the two groups are percentiled against separate pools upstream of here.
     """
     N = len(labels)
     theta = np.linspace(0, 2*np.pi, N, endpoint=False)
@@ -276,6 +344,25 @@ def draw_radar(labels, A_r, B_r, decile_ticks, headerA, subA, subA2, headerB, su
         ax.text(ang, OUTER_LABEL_R, lab, rotation=rot, rotation_mode="anchor",
                 ha="center", va="center", fontsize=AXIS_FS, color=LABEL_COLOR,
                 fontweight=600, clip_on=False, zorder=2.2)
+
+    # Football/Physical divider + "PHYSICAL" label — only when both groups
+    # share the wheel and are still contiguous (sort_by_gap can interleave
+    # the axes, in which case the caller passes show_divider=False).
+    N_total = len(labels)
+    if show_divider and 0 < n_football < N_total:
+        step = (theta[1] - theta[0]) if N_total > 1 else 0.0
+        start_b = theta[n_football] - step / 2.0
+        end_b = theta[-1] + step / 2.0
+        for b_ang in (start_b, end_b):
+            ax.plot([b_ang, b_ang], [0, 100], color=TICK_COLOR, lw=1.3,
+                    ls=(0, (4, 3)), zorder=2.0)
+        phys_mid = float(np.mean(theta[n_football:]))
+        ax.text(
+            phys_mid, OUTER_LABEL_R + 11.5, "PHYSICAL",
+            ha="center", va="center", fontsize=8.5, fontweight="bold",
+            color=LABEL_COLOR, clip_on=False, zorder=2.3,
+            bbox=dict(boxstyle="round,pad=0.28", fc=AX_BG, ec=TICK_COLOR, lw=0.8),
+        )
 
     # center hole
     ax.add_artist(Circle((0,0), radius=INNER_HOLE-0.6, transform=ax.transData._b,
@@ -383,6 +470,8 @@ def select_player_row(frame, players, key_prefix, default_index, side_label):
 # -------------- Page builder per role --------------
 def build_role_page(role_name: str):
     role_defaults = [m for m in ROLE_METRICS.get(role_name, []) if m in df.columns]
+    want_football = radar_data_mode != "Physical only"
+    want_physical = radar_data_mode != "Football only"
 
     left, right = st.columns([1, 3], vertical_alignment="top")
     with left:
@@ -413,14 +502,18 @@ def build_role_page(role_name: str):
             st.warning("Both sides point at the same row — change the player or the season.")
             return
 
-        numeric_cols = df.select_dtypes(include="number").columns.tolist()
-        metrics = st.multiselect("Metrics",
-                                 [c for c in df.columns if c in numeric_cols],
-                                 role_defaults,
-                                 key=f"{role_name}_metrics")
-        if len(metrics) < 5:
-            st.warning("Pick at least 5 metrics.")
-            return
+        if want_football:
+            numeric_cols = df.select_dtypes(include="number").columns.tolist()
+            metrics = st.multiselect("Football metrics" if want_physical else "Metrics",
+                                     [c for c in df.columns if c in numeric_cols],
+                                     role_defaults,
+                                     key=f"{role_name}_metrics")
+            if len(metrics) < 5:
+                st.warning("Pick at least 5 football metrics.")
+                return
+        else:
+            metrics = []
+            st.caption("Physical only — Sofascore running/sprint metrics, fixed set (see Radar settings).")
 
         sort_by_gap = st.checkbox("Sort axes by biggest gap", False, key=f"{role_name}_gap")
         show_avg    = st.checkbox("Show pool average (thin line)", True, key=f"{role_name}_avg")
@@ -430,68 +523,164 @@ def build_role_page(role_name: str):
     rowB = df.loc[idxB]
     pA, pB = rowA["Player"], rowB["Player"]
 
+    # ---- Football pool: IDENTICAL computation to "Football only" regardless
+    # of radar_data_mode — never filtered by physical-data availability, so
+    # turning Physical on never changes the football pool or its percentiles.
     # Pool = union of each side's (League, SEASON) pair. Season has to be part
     # of the key: filtering on league alone, once more than one season is
     # loaded, ranks a player against a pool that mixes several seasons of that
     # league at once, which is meaningless and fails silently.
     pairs = {(rowA["League"], rowA["Season"]), (rowB["League"], rowB["Season"])}
     league_season = pd.Series(list(zip(df["League"], df["Season"])), index=df.index)
-    mask_pool = (
-        group_mask(df["Position"], role_name) &
-        league_season.isin(pairs) &
-        df["Minutes played"].between(min_minutes, max_minutes) &
-        df["Age"].between(min_age, max_age)
-    )
-    pool = df[mask_pool].copy()
 
-    # Guarantee both charted rows are in the pool. The minutes and age sliders
-    # are meant to shape the comparison POOL, not to exclude the two players
-    # being charted — without this, dragging a slider past either player's own
-    # value dropped them and the radar came back empty with no explanation.
-    absent = [i for i in (idxA, idxB) if i not in pool.index]
-    if absent:
-        pool = pd.concat([pool, df.loc[absent]])
+    football_pool = pd.DataFrame()
+    if want_football:
+        mask_pool = (
+            group_mask(df["Position"], role_name) &
+            league_season.isin(pairs) &
+            df["Minutes played"].between(min_minutes, max_minutes) &
+            df["Age"].between(min_age, max_age)
+        )
+        football_pool = df[mask_pool].copy()
 
-    missing_m = [m for m in metrics if m not in pool.columns]
-    if missing_m:
-        st.error(f"Missing metric columns: {missing_m}")
-        return
+        # Guarantee both charted rows are in the pool. The minutes and age
+        # sliders are meant to shape the comparison POOL, not to exclude the
+        # two players being charted — without this, dragging a slider past
+        # either player's own value dropped them with no explanation.
+        absent = [i for i in (idxA, idxB) if i not in football_pool.index]
+        if absent:
+            football_pool = pd.concat([football_pool, df.loc[absent]])
 
-    for m in metrics:
-        pool[m] = pd.to_numeric(pool[m], errors="coerce")
-    pool = pool.dropna(subset=metrics)
-    if pool.empty:
-        st.warning("No players remain in pool after filters.")
-        return
-
-    # dropna() runs AFTER the re-add above, so a charted row with a blank value
-    # in any selected metric can still be evicted here — and the .loc lookups
-    # below would then raise a bare KeyError. Say which side and which metric.
-    for _idx, _side, _row in ((idxA, "A", rowA), (idxB, "B", rowB)):
-        if _idx not in pool.index:
-            _blank = [m for m in metrics if pd.isna(pd.to_numeric(pd.Series([_row.get(m)]), errors="coerce").iloc[0])]
-            st.warning(
-                f"{_row['Player']} ({_row['Season']}, {_row['Team']}) has no value for "
-                f"{', '.join(_blank) or 'one of the selected metrics'} — side {_side} "
-                f"cannot be charted. Deselect that metric or pick another season."
-            )
+        missing_m = [m for m in metrics if m not in football_pool.columns]
+        if missing_m:
+            st.error(f"Missing metric columns: {missing_m}")
             return
 
-    labels = [clean_label(m) for m in metrics]
+        for m in metrics:
+            football_pool[m] = pd.to_numeric(football_pool[m], errors="coerce")
+        football_pool = football_pool.dropna(subset=metrics)
+
+        # dropna() runs AFTER the re-add above, so a charted row with a blank
+        # value in any selected metric can still be evicted here. Say which
+        # side and which metric rather than letting a later .loc raise.
+        if not football_pool.empty:
+            for _idx, _side, _row in ((idxA, "A", rowA), (idxB, "B", rowB)):
+                if _idx not in football_pool.index:
+                    _blank = [m for m in metrics if pd.isna(pd.to_numeric(pd.Series([_row.get(m)]), errors="coerce").iloc[0])]
+                    st.warning(
+                        f"{_row['Player']} ({_row['Season']}, {_row['Team']}) has no value for "
+                        f"{', '.join(_blank) or 'one of the selected metrics'} — side {_side} "
+                        f"cannot be charted. Deselect that metric or pick another season."
+                    )
+                    return
+
+    # ---- Physical pool: a SEPARATE population — only rows that actually have
+    # physical data (350+ physical minutes, outfield — enforced upstream by
+    # build_physical.py, never re-derived here), never mixed with the football
+    # dropna/ranking above. Thin-league floor: under PHYS_MIN_POOL qualifying
+    # players isn't a reliable population to rank against — widen to every
+    # league with physical coverage instead (still role-filtered).
+    physical_pool = pd.DataFrame()
+    if want_physical:
+        if phys_pool_choice == "Top 5 Leagues":
+            phys_leagues = set(TOP5_EUROPE_LEAGUES)
+        elif phys_pool_choice == "Top 9 Europe":
+            phys_leagues = set(TOP9_EUROPE_LEAGUES)
+        elif phys_pool_choice == "All leagues":
+            phys_leagues = set(df["League"].unique())
+        else:  # "Same as football pool"
+            phys_leagues = {rowA["League"], rowB["League"]}
+
+        def _physical_candidates(leagues):
+            cand = df[
+                group_mask(df["Position"], role_name) &
+                df["League"].isin(leagues)
+            ].copy()
+            if "Wyscout ID" not in cand.columns:
+                return cand.iloc[0:0]
+            for label, raw_key in PHYSICAL_METRIC_MAP.items():
+                cand[label] = [
+                    _physical_value(wid, season, raw_key)
+                    for wid, season in zip(cand["Wyscout ID"], cand.get("Season", pd.Series(index=cand.index, dtype=object)))
+                ]
+            return cand.dropna(subset=PHYSICAL_RADAR_METRICS + ["Player"])
+
+        physical_pool = _physical_candidates(phys_leagues)
+        if len(physical_pool) < PHYS_MIN_POOL:
+            physical_pool = _physical_candidates(set(df["League"].unique()))
+
+    football_empty = want_football and football_pool.empty
+    physical_empty = want_physical and physical_pool.empty
+
+    if football_empty and (physical_empty or not want_physical):
+        st.warning("No players remain in pool after filters.")
+        return
+    elif physical_empty and not football_empty:
+        st.info(
+            "No players with physical data (350+ physical minutes, outfield) in the "
+            "chosen Physical pool. Try a wider Physical pool, or switch Metrics back to 'Football only'."
+        )
+        return
+    elif football_empty and physical_empty:
+        st.warning("No players remain in either pool after filters.")
+        return
+
+    football_pool_pct = football_pool[metrics].rank(pct=True) * 100.0 if want_football else pd.DataFrame()
+    physical_pool_pct = physical_pool[PHYSICAL_RADAR_METRICS].rank(pct=True) * 100.0 if want_physical else pd.DataFrame()
+
+    def pct_for_football(idx) -> np.ndarray:
+        if not want_football or not metrics:
+            return np.array([])
+        if idx not in football_pool.index:
+            return np.full(len(metrics), np.nan)
+        # Whole-row .loc, not .loc[idx, metrics]: CB_METRICS repeats "Accurate
+        # passes, %" (pre-existing, not touched here), which gives
+        # football_pool_pct a genuine duplicate-named column. Re-selecting
+        # with the metrics list against a frame that already has that
+        # duplicate multiplies matches combinatorially (19 labels, 21 values
+        # — caught live in testing). A plain whole-row .loc keeps every
+        # column, duplicates included, exactly 1:1 with how it was built.
+        return football_pool_pct.loc[idx].to_numpy(dtype=float)
+
+    def pct_for_physical(idx) -> np.ndarray:
+        if not want_physical:
+            return np.array([])
+        if idx not in physical_pool.index:
+            return np.full(len(PHYSICAL_RADAR_METRICS), np.nan)
+        return physical_pool_pct.loc[idx].to_numpy(dtype=float)
+
+    def pct_for(idx) -> np.ndarray:
+        return np.concatenate([pct_for_football(idx), pct_for_physical(idx)])
 
     # Percentiles for A & B vs pool (0–100 scale). Looked up by row INDEX. The
     # old pct_for() re-matched on player name and averaged across every row that
     # matched, so a player with a transfer or a cup run was charted as the MEAN
     # of their season rows rather than the row actually selected — and with two
     # seasons loaded it averaged across seasons too.
-    pool_pct = pool[metrics].rank(pct=True) * 100.0
-    A_r = pool_pct.loc[idxA].to_numpy(dtype=float)
-    B_r = pool_pct.loc[idxB].to_numpy(dtype=float)
-    AVG_r = np.full(len(metrics), 50.0)
+    A_r = pct_for(idxA)
+    B_r = pct_for(idxB)
+    AVG_r = np.full(len(A_r), 50.0)
 
-    # TRUE deciles (0..100) for each metric — displayed at 1dp (extras)
+    labels = []
+    if want_football:
+        labels += [clean_label(m) for m in metrics]
+    if want_physical:
+        labels += [clean_label(m) for m in PHYSICAL_RADAR_METRICS]
+
+    # TRUE deciles (0..100) for each metric — displayed at 1dp (extras) — each
+    # group from its OWN pool, matching the percentiles above.
     qs = np.linspace(0, 100, NUM_RINGS)
-    decile_ticks = [np.nanpercentile(pool[m].values, qs) for m in metrics]
+    decile_ticks = []
+    if want_football:
+        decile_ticks += [np.nanpercentile(football_pool[m].values, qs) for m in metrics]
+    if want_physical:
+        decile_ticks += [np.nanpercentile(physical_pool[m].values, qs) for m in PHYSICAL_RADAR_METRICS]
+
+    # Football/Physical boundary (for the divider below) — only meaningful
+    # when both groups are on the wheel AND still contiguous; sort_by_gap
+    # interleaves the axes, so the divider is skipped in that case.
+    n_football = len(metrics) if want_football else 0
+    show_divider = want_football and want_physical and not sort_by_gap
 
     if sort_by_gap:
         order = np.argsort(-np.abs(A_r - B_r))
@@ -520,7 +709,8 @@ def build_role_page(role_name: str):
     with right:
         fig = draw_radar(labels, A_r, B_r, decile_ticks,
                          headerA, subA, subA2, headerB, subB, subB2,
-                         show_avg=show_avg, AVG_r=AVG_r)
+                         show_avg=show_avg, AVG_r=AVG_r,
+                         n_football=n_football, show_divider=show_divider)
         st.caption(
             "Ring labels show the **actual dataset values** at each decile (0–100th), rounded to **1 decimal place**. "
             "Axis labels are centered on their metric angle, auto-flipped upright, and placed outside the 100 ring."
